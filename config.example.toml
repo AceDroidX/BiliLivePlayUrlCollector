@@ -1,0 +1,12 @@
+database_url = "sqlite://data/collector.db"
+poll_interval_secs = 10
+degraded_poll_interval_secs = 60
+fallback_poll_interval_secs = 300
+save_raw_snapshots = true
+use_system_proxy = true
+ws_transport = "ws"
+rooms = [21452505]
+
+[http]
+bind = "127.0.0.1:8080"
+# api_token = "change-me-to-enable-bearer-auth"
