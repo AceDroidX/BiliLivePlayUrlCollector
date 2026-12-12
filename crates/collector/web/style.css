@@ -701,6 +701,30 @@ html, body {
   word-break: break-all;
 }
 
+.probe-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  font-size: 12px;
+  font-family: var(--font-mono);
+}
+
+.probe-strip.probe-err {
+  border-color: rgba(239, 68, 68, 0.35);
+  background: var(--red-bg);
+}
+
+.term-tip {
+  text-decoration: underline dotted var(--text-muted);
+  text-underline-offset: 3px;
+  cursor: help;
+}
+
 .expiry-ok {
   color: var(--emerald);
 }

@@ -457,6 +457,18 @@ impl Database {
         Ok(rows)
     }
 
+    pub async fn get_stream_variant_by_id(
+        &self,
+        stream_id: i64,
+    ) -> Result<Option<StreamVariantView>> {
+        let row: Option<StreamVariantDbRow> =
+            sqlx::query_as("SELECT * FROM stream_variants WHERE id = ?")
+                .bind(stream_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.map(StreamVariantView::from))
+    }
+
     pub async fn list_stream_variants(
         &self,
         session_id: i64,

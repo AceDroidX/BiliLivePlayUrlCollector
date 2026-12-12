@@ -15,11 +15,13 @@ const APP_JS: &str = include_str!("../web/app.js");
 use crate::db::{
     Database, LiveSessionRow, RawSnapshotRow, RoomEventRow, StreamFilter, StreamVariantView,
 };
+use crate::probe::{SessionProbeResponse, StreamProbeResult, StreamProber};
 use crate::worker::{RoomRuntimeState, SharedRoomStates};
 
 #[derive(Clone)]
 pub struct ApiState {
     pub db: Database,
+    pub prober: StreamProber,
     pub room_states: SharedRoomStates,
     pub rooms: Vec<i64>,
     pub api_token: Option<Arc<String>>,
@@ -40,6 +42,8 @@ pub fn build_router(state: ApiState) -> Router {
             "/api/sessions/{session_id}/snapshots",
             get(list_session_snapshots),
         )
+        .route("/api/sessions/{session_id}/probe", get(probe_session))
+        .route("/api/streams/{stream_id}/probe", get(probe_stream))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
@@ -275,6 +279,54 @@ async fn list_session_snapshots(
     Ok(Json(rows))
 }
 
+async fn probe_session(
+    State(state): State<ApiState>,
+    Path(session_id): Path<i64>,
+) -> Result<Json<SessionProbeResponse>, (StatusCode, String)> {
+    let session = state
+        .db
+        .get_session_by_id(session_id)
+        .await
+        .map_err(internal_err)?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "session not found".to_string()))?;
+    let streams = state
+        .db
+        .list_stream_variants(session.id, &StreamFilter::default())
+        .await
+        .map_err(internal_err)?;
+    let resp = state
+        .prober
+        .probe_session(session.id, session.live_time, &streams)
+        .await;
+    Ok(Json(resp))
+}
+
+async fn probe_stream(
+    State(state): State<ApiState>,
+    Path(stream_id): Path<i64>,
+) -> Result<Json<StreamProbeResult>, (StatusCode, String)> {
+    let stream = state
+        .db
+        .get_stream_variant_by_id(stream_id)
+        .await
+        .map_err(internal_err)?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                "stream variant not found".to_string(),
+            )
+        })?;
+    let live_time = state
+        .db
+        .get_session_by_id(stream.session_id)
+        .await
+        .map_err(internal_err)?
+        .map(|s| s.live_time)
+        .unwrap_or(0);
+    let res = state.prober.probe_one(&stream, live_time).await;
+    Ok(Json(res))
+}
+
 fn internal_err(e: anyhow::Error) -> (StatusCode, String) {
     (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
 }
@@ -295,6 +347,7 @@ mod tests {
         let db = Database::connect("sqlite::memory:").await.unwrap();
         let state = ApiState {
             db,
+            prober: StreamProber::new(false).unwrap(),
             room_states: Arc::new(RwLock::new(HashMap::new())),
             rooms: vec![21452505],
             api_token: Some(Arc::new("secret-token".to_string())),

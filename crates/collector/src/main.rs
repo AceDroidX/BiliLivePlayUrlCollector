@@ -11,6 +11,7 @@ use collector::api::{ApiState, build_router};
 use collector::bili::BiliClient;
 use collector::config::AppConfig;
 use collector::db::Database;
+use collector::probe::StreamProber;
 use collector::worker::{RoomRuntimeState, spawn_room_workers};
 
 #[tokio::main]
@@ -54,6 +55,7 @@ async fn main() -> Result<()> {
 
     let api_state = ApiState {
         db,
+        prober: StreamProber::new(config.use_system_proxy)?,
         room_states,
         rooms: config.rooms.clone(),
         api_token: config.http.api_token.clone().map(Arc::new),

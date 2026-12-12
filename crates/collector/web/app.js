@@ -21,6 +21,9 @@ const state = {
     codec: "",
   },
   expandedStreamIds: new Set(),
+  probeResults: new Map(),
+  probingSession: false,
+  probingStreamIds: new Set(),
   events: [],
   eventsPage: 0,
   snapshots: [],
@@ -404,6 +407,8 @@ function renderSessionDetail() {
       const res = v.width && v.height ? `${v.width}×${v.height}` : "-";
       const bitrate = v.origin_bitrate ? `${v.origin_bitrate} kbps` : "-";
       const expanded = state.expandedStreamIds.has(v.id);
+      const probingOne = state.probingStreamIds.has(v.id) || state.probingSession;
+      const probeHtml = renderProbeStrip(state.probeResults.get(v.id));
 
       const cdnHtml = expanded
         ? `<div class="cdn-list">
@@ -433,10 +438,11 @@ function renderSessionDetail() {
               <span class="badge badge-offline">${escapeHtml(v.protocol_name)}</span>
               <span class="badge badge-offline">${escapeHtml(v.format_name)}</span>
               <span class="badge badge-offline">${escapeHtml(v.codec_name)}</span>
-              <span class="badge badge-offline">qn=${escapeHtml(v.current_qn)}</span>
+              <span class="badge badge-offline" title="B 站画质代码（10000=原画、400=蓝光、250=超清、150=高清）"><span class="term-tip">qn</span>=${escapeHtml(v.current_qn)}</span>
             </div>
             <div class="stream-actions">
               <button class="btn btn-sm ${v.is_origin ? "btn-origin" : "btn-outline"} btn-copy-url" data-stream-id="${v.id}">复制主 URL</button>
+              <button class="btn btn-sm btn-ghost btn-probe-one" data-stream-id="${v.id}" ${probingOne ? "disabled" : ""}>${probingOne ? "测速中..." : "测速"}</button>
               <button class="btn btn-sm btn-ghost btn-copy-mpv" data-stream-id="${v.id}">mpv</button>
               <button class="btn btn-sm btn-ghost btn-copy-ffmpeg" data-stream-id="${v.id}">ffmpeg</button>
               <button class="btn btn-sm btn-ghost btn-toggle-cdn" data-stream-id="${v.id}">
@@ -452,6 +458,7 @@ function renderSessionDetail() {
             <span>更新 ${escapeHtml(formatTs(v.last_seen_at) + formatSinceLive(v.last_seen_at, s.live_time))}</span>
             <span class="${exp.cls}">${escapeHtml(exp.text)}</span>
           </div>
+          ${probeHtml}
           <div class="stream-path" title="${escapeHtml(v.base_url)}">${escapeHtml(v.normalized_path)}</div>
           ${cdnHtml}
         </div>
@@ -465,6 +472,13 @@ function renderSessionDetail() {
     btn.addEventListener("click", () => {
       const v = byId.get(Number(btn.getAttribute("data-stream-id")));
       if (v) copyText(v.primary_url, "已复制主播放 URL");
+    });
+  });
+
+  list.querySelectorAll(".btn-probe-one").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = Number(btn.getAttribute("data-stream-id"));
+      probeSingleStream(id);
     });
   });
 
@@ -502,6 +516,132 @@ function renderSessionDetail() {
       if (item) copyText(item.full_url, `已复制节点 #${idx + 1} URL`);
     });
   });
+}
+
+// Stream Latency Probing
+const TERM_TIPS = {
+  TTFB: "Time To First Byte（首字节响应耗时）：从发起 HTTP 请求到收到 CDN 返回第一个字节的时间，反映网络与节点响应速度。",
+  BSRS: "B 站自研直播流媒体服务端（Bilibili Simple RTMP/FLV Server）。建连时会将 FLV 首包 PTS 时间戳归零，因此无法直接从包头反推绝对延迟，但可正常测试连通性与 TTFB。",
+  TLSS: "腾讯云直播流媒体服务端（Tencent Live Streaming Server）。保留源端原始 PTS 时间戳，FLV 流也可据此推算近似延迟。",
+  PTS: "Presentation Time Stamp（显示时间戳）：音视频帧相对开播推流起点的毫秒时间戳。",
+  APPROX_DELAY: "端到端近似延迟：按 (当前时间 - 开播时间 live_time - 最新媒体 PTS) 推算，可能受本机与 B 站服务器时钟差及 live_time 秒级精度影响。",
+  PDT_DELAY: "基于 HLS TS 播放列表中 #EXT-X-PROGRAM-DATE-TIME 绝对时间标签与服务端 Date 响应头计算的最新分片延迟（秒级精度）。",
+  REL_ORIGIN: "同一时刻对比该流与同场次 origin 真原画的源端 PTS 差值，可毫秒级精确反映二压转码额外引入的延迟（不受本机时钟偏差影响）。",
+  PLAYLIST_BUF: "当前 HLS .m3u8 播放列表中所有 #EXTINF 分片时长之和，反映服务端当前切片窗口的总缓冲时长。",
+};
+
+function tipHtml(label, tipKey) {
+  return `<span class="term-tip" title="${escapeHtml(TERM_TIPS[tipKey] || "")}">${escapeHtml(label)}</span>`;
+}
+
+function formatMsAsSec(ms) {
+  return `${(ms / 1000).toFixed(2)}s`;
+}
+
+function renderProbeStrip(p) {
+  if (!p) return "";
+  if (!p.ok) {
+    return `
+      <div class="probe-strip probe-err">
+        <span class="badge badge-ws-off">不可用 ${escapeHtml(p.http_status ? `HTTP ${p.http_status}` : "ERR")}</span>
+        <span>${tipHtml("TTFB", "TTFB")} ${escapeHtml(p.ttfb_ms)}ms</span>
+        <span>${escapeHtml(p.error || "连接失败")}</span>
+        <span class="muted">探测于 ${escapeHtml(formatTs(p.probed_at))}</span>
+      </div>
+    `;
+  }
+
+  const parts = [
+    `<span class="badge badge-live">HTTP ${escapeHtml(p.http_status || 200)}</span>`,
+    `<span>${tipHtml("TTFB", "TTFB")} ${escapeHtml(p.ttfb_ms)}ms</span>`,
+  ];
+
+  if (p.approx_delay_ms !== null && p.approx_delay_ms !== undefined) {
+    const labelHtml =
+      p.probe_kind === "ts"
+        ? tipHtml("PDT延迟", "PDT_DELAY")
+        : tipHtml("近似延迟", "APPROX_DELAY");
+    parts.push(`<span>${labelHtml} <strong>${escapeHtml(formatMsAsSec(p.approx_delay_ms))}</strong></span>`);
+  }
+
+  if (p.relative_to_origin_ms !== null && p.relative_to_origin_ms !== undefined) {
+    const rel = p.relative_to_origin_ms;
+    const sign = rel >= 0 ? "+" : "";
+    const cls = rel <= 200 ? "badge-origin" : "badge-degraded";
+    const text = rel === 0 ? "真原画基准" : `相对真原画 ${sign}${formatMsAsSec(rel)}`;
+    parts.push(
+      `<span class="badge ${cls}" title="${escapeHtml(TERM_TIPS.REL_ORIGIN)}"><span class="term-tip">${escapeHtml(text)}</span></span>`
+    );
+  }
+
+  if (p.playlist_buffer_ms) {
+    parts.push(
+      `<span class="muted">${tipHtml("列表缓冲", "PLAYLIST_BUF")} ${escapeHtml(formatMsAsSec(p.playlist_buffer_ms))}</span>`
+    );
+  }
+
+  if (p.server_hint) {
+    if (p.server_hint === "BSRS" && p.edge_pts_ms === null) {
+      parts.push(
+        `<span class="muted">${tipHtml("BSRS", "BSRS")} (首包${tipHtml("PTS", "PTS")}归零)</span>`
+      );
+    } else if (p.server_hint === "BSRS") {
+      parts.push(`<span class="muted">${tipHtml("BSRS", "BSRS")}</span>`);
+    } else if (p.server_hint === "TLSS") {
+      parts.push(`<span class="muted">${tipHtml("TLSS", "TLSS")}</span>`);
+    } else {
+      parts.push(`<span class="muted">${escapeHtml(p.server_hint)}</span>`);
+    }
+  }
+
+  parts.push(`<span class="muted">探测于 ${escapeHtml(formatTs(p.probed_at))}</span>`);
+  return `<div class="probe-strip">${parts.join("")}</div>`;
+}
+
+async function probeCurrentSession() {
+  if (!state.selectedSessionId || state.probingSession) return;
+  state.probingSession = true;
+  const btn = $("btnProbeSession");
+  btn.disabled = true;
+  btn.textContent = "探测中...";
+  renderSessionDetail();
+
+  try {
+    const resp = await apiFetch(`/api/sessions/${state.selectedSessionId}/probe`);
+    for (const item of resp.results || []) {
+      state.probeResults.set(item.stream_id, item);
+    }
+    const okCount = (resp.results || []).filter((r) => r.ok).length;
+    showToast(`探测完成：${okCount}/${(resp.results || []).length} 路流可用`);
+  } catch (err) {
+    if (err.message !== "Unauthorized") {
+      showToast(`探测失败: ${err.message}`, true);
+    }
+  } finally {
+    state.probingSession = false;
+    btn.disabled = false;
+    btn.textContent = "测试全部延迟";
+    renderSessionDetail();
+  }
+}
+
+async function probeSingleStream(streamId) {
+  if (state.probingStreamIds.has(streamId)) return;
+  state.probingStreamIds.add(streamId);
+  renderSessionDetail();
+
+  try {
+    const item = await apiFetch(`/api/streams/${streamId}/probe`);
+    state.probeResults.set(item.stream_id, item);
+    showToast(item.ok ? `流 #${streamId} 可用 (TTFB ${item.ttfb_ms}ms)` : `流 #${streamId} 不可用 (${item.error || "失败"})`, !item.ok);
+  } catch (err) {
+    if (err.message !== "Unauthorized") {
+      showToast(`探测失败: ${err.message}`, true);
+    }
+  } finally {
+    state.probingStreamIds.delete(streamId);
+    renderSessionDetail();
+  }
 }
 
 // Room Events Tab
@@ -781,7 +921,8 @@ function bindEvents() {
     renderSessionDetail();
   });
 
-  // Snapshots modal
+  // Snapshots modal & Probe button
+  $("btnProbeSession").addEventListener("click", probeCurrentSession);
   $("btnOpenSnapshots").addEventListener("click", openSnapshotsModal);
   $("btnCloseSnapshotsModal").addEventListener("click", () => {
     $("snapshotsModal").classList.add("hidden");
