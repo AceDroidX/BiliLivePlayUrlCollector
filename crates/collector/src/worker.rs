@@ -86,6 +86,7 @@ pub fn spawn_room_workers(
 fn start_long_connection(
     room_id: i64,
     transport: WsTransport,
+    use_system_proxy: bool,
     bili: BiliClient,
 ) -> KeepLiveConnection {
     let keep_opts = KeepLiveOptions::default();
@@ -107,6 +108,14 @@ fn start_long_connection(
                         })?;
                     Ok(WsOptions {
                         address: conf.address,
+                        use_system_proxy,
+                        headers: vec![
+                            ("Origin".to_string(), "https://live.bilibili.com".to_string()),
+                            (
+                                "User-Agent".to_string(),
+                                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36".to_string(),
+                            ),
+                        ],
                         live: LiveOptions {
                             protover: 3,
                             key: Some(conf.key),
@@ -114,6 +123,7 @@ fn start_long_connection(
                             buvid,
                             ..LiveOptions::default()
                         },
+                        ..WsOptions::default()
                     })
                 })
             })
@@ -167,7 +177,12 @@ async fn run_room_worker(
         current_live_time = Some(latest.live_time);
     }
 
-    let ws_conn = start_long_connection(room_id, config.ws_transport, bili.clone());
+    let ws_conn = start_long_connection(
+        room_id,
+        config.ws_transport,
+        config.use_system_proxy,
+        bili.clone(),
+    );
     let mut ws_rx = ws_conn.subscribe();
 
     // Initial poll on startup to detect if room is already live

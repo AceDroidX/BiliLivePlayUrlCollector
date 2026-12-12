@@ -1,44 +1,48 @@
 pub mod connection;
 pub mod error;
 pub mod event;
+#[cfg(feature = "extra")]
 pub mod extra;
 pub mod options;
 pub mod protocol;
+#[cfg(feature = "tcp")]
 pub mod tcp;
+#[cfg(feature = "ws")]
 pub mod ws;
 
-pub use connection::{KeepLiveConnection, LiveConnection};
+pub use connection::{DEFAULT_EVENT_CHANNEL_CAPACITY, KeepLiveConnection, LiveConnection};
 pub use error::{Error, Result};
 pub use event::{LiveEvent, RoomChangeEvent};
+#[cfg(feature = "extra")]
 pub use extra::{
-    DanmuConf, DanmuHost, DanmuInfoData, get_conf, get_conf_with_client, get_room_id,
-    get_room_id_with_client,
+    DanmuConf, DanmuHost, DanmuInfoData, WbiKeys, WbiSigner, enc_wbi, encode_uri_component,
+    extract_cookie_value, extract_key_from_url, get_conf, get_conf_with_client, get_conf_with_wbi,
+    get_mixin_key, get_room_id, get_room_id_with_client,
 };
+#[cfg(feature = "tcp")]
+pub use options::TcpOptions;
+#[cfg(feature = "ws")]
+pub use options::WsOptions;
 pub use options::{
     DEFAULT_TCP_HOST, DEFAULT_TCP_PORT, DEFAULT_WS_ADDRESS, KeepLiveOptions, LiveOptions,
-    TcpOptions, WsOptions,
 };
 pub use protocol::{
     AuthBody, HEADER_LEN, OP_AUTH, OP_AUTH_REPLY, OP_HEARTBEAT, OP_HEARTBEAT_REPLY, OP_MESSAGE,
     PROTO_BROTLI, PROTO_HEARTBEAT, PROTO_JSON, PROTO_ZLIB, Packet, cut_frames, decode_packet,
     encode_heartbeat, encode_join, encode_join_value, encode_packet,
 };
+#[cfg(feature = "tcp")]
 pub use tcp::{KeepLiveTcp, LiveTcp, TcpOptionsFuture};
+#[cfg(feature = "ws")]
 pub use ws::{KeepLiveWs, LiveWs, WsOptionsFuture};
 
 #[cfg(test)]
 mod tests {
     use std::io::Write;
-    use std::time::Duration;
 
     use flate2::Compression;
     use flate2::write::ZlibEncoder;
-    use futures_util::{SinkExt, StreamExt};
     use serde_json::json;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-    use tokio_tungstenite::accept_async;
-    use tokio_tungstenite::tungstenite::Message;
 
     use super::*;
 
@@ -135,8 +139,13 @@ mod tests {
         assert_eq!(ev.cmd(), Some("DANMU_MSG"));
     }
 
+    #[cfg(feature = "tcp")]
     #[tokio::test]
     async fn test_live_tcp_mock_server() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -147,12 +156,10 @@ mod tests {
             assert!(n >= HEADER_LEN);
             assert_eq!(u32::from_be_bytes(buf[8..12].try_into().unwrap()), OP_AUTH);
 
-            // Send Welcome + Live message
             sock.write_all(&make_frame(PROTO_HEARTBEAT, OP_AUTH_REPLY, b"{}"))
                 .await
                 .unwrap();
 
-            // Expect initial heartbeat
             let n = sock.read(&mut buf).await.unwrap();
             assert!(n >= HEADER_LEN);
             assert_eq!(
@@ -212,14 +219,36 @@ mod tests {
         conn.close();
     }
 
+    #[cfg(feature = "ws")]
     #[tokio::test]
-    async fn test_live_ws_mock_server() {
+    async fn test_live_ws_custom_headers_and_mock_server() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_hdr_async;
+        use tokio_tungstenite::tungstenite::Message;
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let seen_ua = Arc::new(Mutex::new(None::<String>));
+        let seen_ua_srv = Arc::clone(&seen_ua);
 
         tokio::spawn(async move {
             let (sock, _) = listener.accept().await.unwrap();
-            let mut ws = accept_async(sock).await.unwrap();
+            let mut ws = accept_hdr_async(sock, move |req: &Request, resp: Response| {
+                let ua = req
+                    .headers()
+                    .get("user-agent")
+                    .and_then(|v| v.to_str().ok())
+                    .map(String::from);
+                *seen_ua_srv.lock().unwrap() = ua;
+                Ok(resp)
+            })
+            .await
+            .unwrap();
+
             let auth = ws.next().await.unwrap().unwrap();
             assert!(matches!(auth, Message::Binary(_)));
 
@@ -253,7 +282,9 @@ mod tests {
             21452505,
             WsOptions {
                 address: format!("ws://{addr}/sub"),
-                live: LiveOptions::default(),
+                headers: vec![("User-Agent".into(), "BiliCustomUA/1.0".into())],
+                use_system_proxy: false,
+                ..WsOptions::default()
             },
         );
         let mut rx = conn.subscribe();
@@ -272,6 +303,101 @@ mod tests {
 
         assert!(got_preparing);
         assert_eq!(conn.online(), 777);
+        assert_eq!(
+            seen_ua.lock().unwrap().as_deref(),
+            Some("BiliCustomUA/1.0")
+        );
         conn.close();
+    }
+
+    #[cfg(feature = "ws")]
+    #[tokio::test]
+    async fn test_live_ws_http_connect_proxy() {
+        use std::time::Duration;
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::Message;
+
+        // 1. Target mock WS server
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (sock, _) = target_listener.accept().await.unwrap();
+            let mut ws = accept_async(sock).await.unwrap();
+            let _auth = ws.next().await.unwrap().unwrap();
+            ws.send(Message::Binary(
+                make_frame(PROTO_HEARTBEAT, OP_AUTH_REPLY, b"{}").into(),
+            ))
+            .await
+            .unwrap();
+            let _hb = ws.next().await.unwrap().unwrap();
+            ws.send(Message::Binary(
+                make_frame(PROTO_HEARTBEAT, OP_HEARTBEAT_REPLY, &555u32.to_be_bytes()).into(),
+            ))
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        // 2. Mock HTTP CONNECT proxy server
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (mut client_sock, _) = proxy_listener.accept().await.unwrap();
+            let mut req_buf = Vec::new();
+            let mut b = [0u8; 1];
+            while !req_buf.ends_with(b"\r\n\r\n") {
+                client_sock.read_exact(&mut b).await.unwrap();
+                req_buf.push(b[0]);
+            }
+            let req_str = String::from_utf8_lossy(&req_buf);
+            assert!(req_str.starts_with(&format!("CONNECT {target_addr} HTTP/1.1")));
+            assert!(req_str.contains("Proxy-Authorization: Basic dXNlcjpwYXNz"));
+
+            let mut upstream = TcpStream::connect(target_addr).await.unwrap();
+            client_sock
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut client_sock, &mut upstream).await;
+        });
+
+        let conn = LiveWs::connect(
+            21452505,
+            WsOptions {
+                address: format!("ws://{target_addr}/sub"),
+                proxy: Some(format!("http://user:pass@{proxy_addr}")),
+                use_system_proxy: false,
+                ..WsOptions::default()
+            },
+        );
+        let mut rx = conn.subscribe();
+
+        let mut got_hb = false;
+        for _ in 0..10 {
+            let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(ev, LiveEvent::Heartbeat(555)) {
+                got_hb = true;
+                break;
+            }
+        }
+        assert!(got_hb);
+        conn.close();
+    }
+
+    #[cfg(feature = "ws")]
+    #[test]
+    fn test_no_proxy_matching() {
+        assert!(ws::is_no_proxy_match("127.0.0.1", "localhost,127.0.0.1"));
+        assert!(ws::is_no_proxy_match("sub.example.com", ".example.com"));
+        assert!(!ws::is_no_proxy_match("broadcastlv.chat.bilibili.com", "localhost,127.0.0.1"));
+        assert!(ws::is_no_proxy_match("anything.com", "*"));
     }
 }

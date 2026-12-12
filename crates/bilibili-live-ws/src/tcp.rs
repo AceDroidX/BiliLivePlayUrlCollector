@@ -10,19 +10,18 @@ use tokio::time::{Instant, sleep_until};
 use tracing::{debug, warn};
 
 use crate::connection::{
-    Command, EVENT_CHANNEL_CAPACITY, KeepLiveConnection, LiveConnection, build_auth_packet,
+    Command, KeepLiveConnection, LiveConnection, build_auth_packet, wait_or_shutdown,
 };
 use crate::error::Result;
 use crate::event::LiveEvent;
 use crate::options::{KeepLiveOptions, TcpOptions};
 use crate::protocol::{HEADER_LEN, Packet, decode_packet, encode_heartbeat};
-use crate::ws::wait_or_shutdown;
 
 pub struct LiveTcp;
 
 impl LiveTcp {
     pub fn connect(room_id: u64, options: TcpOptions) -> LiveConnection {
-        let (tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let (tx, _) = broadcast::channel(options.live.channel_capacity.max(1));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let online = Arc::new(AtomicU32::new(0));
         let live = Arc::new(AtomicBool::new(false));
@@ -219,7 +218,7 @@ impl KeepLiveTcp {
     where
         F: Fn() -> TcpOptionsFuture + Send + Sync + 'static,
     {
-        let (tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let (tx, _) = broadcast::channel(keep_options.channel_capacity.max(1));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let online = Arc::new(AtomicU32::new(0));
         let connected = Arc::new(AtomicBool::new(false));

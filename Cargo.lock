@@ -142,6 +142,8 @@ dependencies = [
  "brotli",
  "flate2",
  "futures-util",
+ "hex",
+ "md-5",
  "reqwest",
  "serde",
  "serde_json",
@@ -149,6 +151,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -249,8 +252,6 @@ dependencies = [
  "axum",
  "bilibili-live-ws",
  "dotenvy",
- "hex",
- "md-5",
  "reqwest",
  "serde",
  "serde_json",

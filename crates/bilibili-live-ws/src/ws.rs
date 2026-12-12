@@ -2,19 +2,23 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::{Instant, sleep_until};
-use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, client_async_tls, connect_async};
 use tracing::{debug, warn};
+use url::Url;
 
 use crate::connection::{
-    Command, EVENT_CHANNEL_CAPACITY, KeepLiveConnection, LiveConnection, build_auth_packet,
+    Command, KeepLiveConnection, LiveConnection, build_auth_packet, wait_or_shutdown,
 };
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::event::LiveEvent;
 use crate::options::{KeepLiveOptions, WsOptions};
 use crate::protocol::{Packet, decode_packet, encode_heartbeat};
@@ -23,7 +27,7 @@ pub struct LiveWs;
 
 impl LiveWs {
     pub fn connect(room_id: u64, options: WsOptions) -> LiveConnection {
-        let (tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let (tx, _) = broadcast::channel(options.live.channel_capacity.max(1));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let online = Arc::new(AtomicU32::new(0));
         let live = Arc::new(AtomicBool::new(false));
@@ -46,6 +50,216 @@ impl LiveWs {
     }
 }
 
+async fn connect_ws_stream(options: &WsOptions) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
+    let mut req = options
+        .address
+        .as_str()
+        .into_client_request()
+        .map_err(Error::WebSocket)?;
+
+    for (name, value) in &options.headers {
+        let header_name = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|e| Error::InvalidHeader(format!("invalid header name '{name}': {e}")))?;
+        let header_value = HeaderValue::from_str(value)
+            .map_err(|e| Error::InvalidHeader(format!("invalid header value for '{name}': {e}")))?;
+        req.headers_mut().insert(header_name, header_value);
+    }
+
+    let target_url = Url::parse(&options.address)
+        .map_err(|e| Error::Proxy(format!("invalid ws url '{}': {e}", options.address)))?;
+
+    let proxy_url = resolve_proxy_url(&target_url, options);
+    if let Some(proxy_str) = proxy_url {
+        let stream = establish_http_connect_tunnel(&proxy_str, &target_url).await?;
+        let (ws_stream, _) = client_async_tls(req, stream)
+            .await
+            .map_err(Error::WebSocket)?;
+        Ok(ws_stream)
+    } else {
+        let (ws_stream, _) = connect_async(req).await.map_err(Error::WebSocket)?;
+        Ok(ws_stream)
+    }
+}
+
+fn resolve_proxy_url(target_url: &Url, options: &WsOptions) -> Option<String> {
+    if let Some(ref explicit) = options.proxy {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if !options.use_system_proxy {
+        return None;
+    }
+
+    let host = target_url.host_str().unwrap_or("");
+    if is_no_proxy_host(host) {
+        return None;
+    }
+
+    let is_tls = target_url.scheme().eq_ignore_ascii_case("wss");
+    let keys: &[&str] = if is_tls {
+        &["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy"]
+    } else {
+        &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+    };
+
+    for key in keys {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn is_no_proxy_host(host: &str) -> bool {
+    let no_proxy = std::env::var("NO_PROXY")
+        .or_else(|_| std::env::var("no_proxy"))
+        .unwrap_or_default();
+    is_no_proxy_match(host, &no_proxy)
+}
+
+pub(crate) fn is_no_proxy_match(host: &str, no_proxy: &str) -> bool {
+    let host_lc = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if host_lc.is_empty() {
+        return false;
+    }
+    for entry in no_proxy.split(',') {
+        let rule = entry.trim().to_ascii_lowercase();
+        if rule.is_empty() {
+            continue;
+        }
+        if rule == "*" {
+            return true;
+        }
+        let rule_host = rule.split(':').next().unwrap_or(&rule);
+        if let Some(suffix) = rule_host.strip_prefix('.') {
+            if host_lc == suffix || host_lc.ends_with(&format!(".{suffix}")) {
+                return true;
+            }
+        } else if host_lc == rule_host || host_lc.ends_with(&format!(".{rule_host}")) {
+            return true;
+        }
+    }
+    false
+}
+
+async fn establish_http_connect_tunnel(proxy_str: &str, target_url: &Url) -> Result<TcpStream> {
+    let proxy_url = Url::parse(proxy_str)
+        .map_err(|e| Error::Proxy(format!("invalid proxy url '{proxy_str}': {e}")))?;
+
+    if !matches!(proxy_url.scheme(), "http" | "https") {
+        return Err(Error::Proxy(format!(
+            "unsupported proxy scheme '{}', only http CONNECT proxy is supported",
+            proxy_url.scheme()
+        )));
+    }
+
+    let proxy_host = proxy_url
+        .host_str()
+        .ok_or_else(|| Error::Proxy(format!("missing host in proxy url '{proxy_str}'")))?;
+    let proxy_port = proxy_url.port_or_known_default().unwrap_or(8080);
+
+    let target_host = target_url
+        .host_str()
+        .ok_or_else(|| Error::Proxy("missing host in ws target url".to_string()))?;
+    let target_port = target_url.port_or_known_default().unwrap_or_else(|| {
+        if target_url.scheme().eq_ignore_ascii_case("wss") {
+            443
+        } else {
+            80
+        }
+    });
+
+    let mut stream = TcpStream::connect((proxy_host, proxy_port))
+        .await
+        .map_err(|e| Error::Proxy(format!("failed to connect proxy {proxy_host}:{proxy_port}: {e}")))?;
+
+    let mut connect_req = format!(
+        "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\nProxy-Connection: Keep-Alive\r\n"
+    );
+
+    if !proxy_url.username().is_empty() || proxy_url.password().is_some() {
+        let creds = format!(
+            "{}:{}",
+            proxy_url.username(),
+            proxy_url.password().unwrap_or("")
+        );
+        connect_req.push_str(&format!(
+            "Proxy-Authorization: Basic {}\r\n",
+            base64_encode(creds.as_bytes())
+        ));
+    }
+    connect_req.push_str("\r\n");
+
+    stream
+        .write_all(connect_req.as_bytes())
+        .await
+        .map_err(|e| Error::Proxy(format!("failed to write CONNECT request: {e}")))?;
+
+    // Read proxy HTTP response header up to \r\n\r\n (bounded to 8 KiB)
+    let mut resp_buf = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    while resp_buf.len() < 8192 {
+        let n = stream
+            .read(&mut byte)
+            .await
+            .map_err(|e| Error::Proxy(format!("failed to read CONNECT response: {e}")))?;
+        if n == 0 {
+            return Err(Error::Proxy(
+                "proxy closed connection before completing CONNECT".to_string(),
+            ));
+        }
+        resp_buf.push(byte[0]);
+        if resp_buf.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+
+    let resp_text = String::from_utf8_lossy(&resp_buf);
+    let status_line = resp_text.lines().next().unwrap_or("");
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok());
+
+    if status_code != Some(200) {
+        return Err(Error::Proxy(format!(
+            "proxy CONNECT rejected: {status_line}"
+        )));
+    }
+
+    Ok(stream)
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
 async fn run_ws_connection(
     room_id: u64,
     options: WsOptions,
@@ -55,8 +269,8 @@ async fn run_ws_connection(
     live: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
 ) {
-    let ws_stream = match connect_async(&options.address).await {
-        Ok((stream, _)) => stream,
+    let ws_stream = match connect_ws_stream(&options).await {
+        Ok(stream) => stream,
         Err(e) => {
             let _ = tx.send(LiveEvent::Error(format!("ws connect failed: {e}")));
             closed.store(true, Ordering::SeqCst);
@@ -198,7 +412,7 @@ impl KeepLiveWs {
     where
         F: Fn() -> WsOptionsFuture + Send + Sync + 'static,
     {
-        let (tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let (tx, _) = broadcast::channel(keep_options.channel_capacity.max(1));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let online = Arc::new(AtomicU32::new(0));
         let connected = Arc::new(AtomicBool::new(false));
@@ -322,14 +536,4 @@ async fn run_keep_live_ws<F>(
     }
 
     connected.store(false, Ordering::Relaxed);
-}
-
-pub(crate) async fn wait_or_shutdown(
-    shutdown_rx: &mut watch::Receiver<bool>,
-    duration: Duration,
-) -> bool {
-    tokio::select! {
-        _ = tokio::time::sleep(duration) => false,
-        _ = shutdown_rx.changed() => *shutdown_rx.borrow(),
-    }
 }

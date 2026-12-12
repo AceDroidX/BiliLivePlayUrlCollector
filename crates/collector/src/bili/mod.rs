@@ -1,17 +1,15 @@
 pub mod models;
-pub mod wbi;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use bilibili_live_ws::DanmuConf;
+use bilibili_live_ws::{DanmuConf, WbiSigner, extract_cookie_value, get_conf_with_wbi};
 use reqwest::header::{COOKIE, HeaderMap, HeaderValue, REFERER, USER_AGENT};
 use tokio::sync::Mutex;
 use tracing::warn;
 
 use self::models::{ApiResponse, RoomBaseInfoData, RoomBaseInfoItem, RoomPlayInfoData};
-use self::wbi::{WbiSigner, extract_cookie_value};
 
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
 const DANMU_INFO_MIN_INTERVAL: Duration = Duration::from_secs(1);
@@ -90,7 +88,8 @@ impl BiliClient {
             let query = self
                 .wbi
                 .sign_params(&self.http, &self.headers, &params)
-                .await?;
+                .await
+                .context("failed to sign getRoomPlayInfo params")?;
             let url = format!(
                 "https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo?{query}"
             );
@@ -173,73 +172,10 @@ impl BiliClient {
             }
         }
 
-        let res = self.fetch_danmu_info_inner(room_id).await;
+        let res = get_conf_with_wbi(&self.http, &self.headers, &self.wbi, room_id as u64)
+            .await
+            .context("getDanmuInfo failed");
         *last_call = Some(Instant::now());
         res
-    }
-
-    async fn fetch_danmu_info_inner(&self, room_id: i64) -> Result<DanmuConf> {
-        let params = vec![
-            ("id".to_string(), room_id.to_string()),
-            ("type".to_string(), "0".to_string()),
-            ("web_location".to_string(), "0.0".to_string()),
-        ];
-
-        for attempt in 0..2 {
-            let query = self
-                .wbi
-                .sign_params(&self.http, &self.headers, &params)
-                .await?;
-            let url = format!(
-                "https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo?{query}"
-            );
-            let parsed: ApiResponse<bilibili_live_ws::DanmuInfoData> = self
-                .http
-                .get(&url)
-                .headers(self.headers.clone())
-                .send()
-                .await
-                .context("getDanmuInfo request failed")?
-                .json()
-                .await
-                .context("failed to parse getDanmuInfo json")?;
-
-            if parsed.code == 0 {
-                let data = parsed
-                    .data
-                    .context("missing data in getDanmuInfo response")?;
-                let first_host = data
-                    .host_list
-                    .first()
-                    .context("empty host_list in getDanmuInfo")?;
-                let address = format!("wss://{}/sub", first_host.host);
-                return Ok(DanmuConf {
-                    key: data.token.clone(),
-                    host: first_host.host.clone(),
-                    port: first_host.port,
-                    wss_port: first_host.wss_port,
-                    address,
-                    raw: data,
-                });
-            }
-
-            if (parsed.code == -352 || parsed.code == -403) && attempt == 0 {
-                warn!(
-                    room_id,
-                    code = parsed.code,
-                    "getDanmuInfo wbi/risk error, refreshing wbi keys and retrying once"
-                );
-                self.wbi.invalidate().await;
-                continue;
-            }
-
-            bail!(
-                "getDanmuInfo api error (code={}): {}",
-                parsed.code,
-                parsed.message
-            );
-        }
-
-        unreachable!()
     }
 }

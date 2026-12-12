@@ -5,10 +5,12 @@ use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::error::{Error, Result};
 use crate::event::LiveEvent;
+#[cfg(any(feature = "ws", feature = "tcp"))]
 use crate::options::LiveOptions;
+#[cfg(any(feature = "ws", feature = "tcp"))]
 use crate::protocol::{AuthBody, encode_join, encode_join_value};
 
-pub(crate) const EVENT_CHANNEL_CAPACITY: usize = 256;
+pub const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 1024;
 
 #[derive(Debug)]
 pub(crate) enum Command {
@@ -90,6 +92,18 @@ impl KeepLiveConnection {
     }
 }
 
+#[cfg(any(feature = "ws", feature = "tcp"))]
+pub(crate) async fn wait_or_shutdown(
+    shutdown_rx: &mut watch::Receiver<bool>,
+    duration: std::time::Duration,
+) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(duration) => false,
+        _ = shutdown_rx.changed() => *shutdown_rx.borrow(),
+    }
+}
+
+#[cfg(any(feature = "ws", feature = "tcp"))]
 pub(crate) fn build_auth_packet(room_id: u64, opts: &LiveOptions) -> Result<Vec<u8>> {
     if let Some(ref custom) = opts.auth_body {
         encode_join_value(custom)
