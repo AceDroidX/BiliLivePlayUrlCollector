@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BiliLive PlayUrl Collector</title>
+  <link rel="stylesheet" href="/assets/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <span class="brand-dot" id="healthDot" title="服务状态"></span>
+        <h1>BiliLive Collector</h1>
+      </div>
+      <span class="health-pill" id="healthText">连接中...</span>
+    </div>
+    <div class="topbar-right">
+      <button class="btn btn-ghost" id="btnToggleRefresh" title="切换自动刷新">
+        <span id="refreshIcon">●</span>
+        <span id="refreshLabel">自动 5s</span>
+      </button>
+      <button class="btn btn-ghost" id="btnRefreshNow" title="立即刷新">刷新</button>
+      <button class="btn btn-ghost" id="btnToken" title="设置 API Token">Token</button>
+      <button class="btn btn-ghost" id="btnTheme" title="切换深色/浅色主题">浅色</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Room Dashboard -->
+    <section class="section">
+      <div class="section-header">
+        <h2>监控房间看板</h2>
+        <span class="muted mono" id="lastSyncText">尚未同步</span>
+      </div>
+      <div class="rooms-grid" id="roomsGrid">
+        <div class="empty-card">正在加载房间状态...</div>
+      </div>
+    </section>
+
+    <!-- Main Workspace Tabs -->
+    <section class="section">
+      <div class="tabs-bar">
+        <div class="tabs">
+          <button class="tab active" data-tab="sessions">直播场次与流变体</button>
+          <button class="tab" data-tab="events">长连接事件时间线</button>
+        </div>
+        <div class="room-filter-wrap">
+          <label class="muted" for="roomFilterSelect">房间筛选</label>
+          <select id="roomFilterSelect" class="select">
+            <option value="">全部房间</option>
+          </select>
+        </div>
+      </div>
+
+      <!-- Tab 1: Sessions & Streams -->
+      <div class="tab-panel active" id="panel-sessions">
+        <div class="split-layout">
+          <aside class="sessions-pane">
+            <div class="pane-header">
+              <h3>历史直播场次</h3>
+              <span class="muted mono" id="sessionsCount">0</span>
+            </div>
+            <div class="sessions-list" id="sessionsList">
+              <div class="empty-state">暂无直播场次</div>
+            </div>
+            <div class="pagination" id="sessionsPagination">
+              <button class="btn btn-sm btn-ghost" id="btnSessionsPrev" disabled>上一页</button>
+              <span class="muted mono" id="sessionsPageInfo">第 1 页</span>
+              <button class="btn btn-sm btn-ghost" id="btnSessionsNext" disabled>下一页</button>
+            </div>
+          </aside>
+
+          <div class="streams-pane">
+            <div class="session-banner" id="sessionBanner">
+              <div class="empty-state">请从左侧选择一场直播，或点击上方房间卡片查看最新场次</div>
+            </div>
+
+            <div class="filter-bar hidden" id="streamFilterBar">
+              <label class="checkbox-pill">
+                <input type="checkbox" id="filterOriginOnly" />
+                <span>仅真原画 (origin)</span>
+              </label>
+              <select id="filterProtocol" class="select select-sm">
+                <option value="">全部协议</option>
+                <option value="http_stream">http_stream</option>
+                <option value="http_hls">http_hls</option>
+              </select>
+              <select id="filterFormat" class="select select-sm">
+                <option value="">全部封装</option>
+                <option value="flv">flv</option>
+                <option value="ts">ts</option>
+                <option value="fmp4">fmp4</option>
+              </select>
+              <select id="filterCodec" class="select select-sm">
+                <option value="">全部编码</option>
+                <option value="avc">avc</option>
+                <option value="hevc">hevc</option>
+                <option value="av1">av1</option>
+              </select>
+              <div class="filter-spacer"></div>
+              <button class="btn btn-sm btn-outline" id="btnOpenSnapshots">原始 JSON 快照</button>
+            </div>
+
+            <div class="streams-list" id="streamsList"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 2: Room Events -->
+      <div class="tab-panel" id="panel-events">
+        <div class="events-header">
+          <div class="muted">展示长连接捕获的 <code class="mono">LIVE</code>（开播/中途断流重推）、<code class="mono">PREPARING</code>（下播）、<code class="mono">ROOM_CHANGE</code>（标题/分区变更）事件</div>
+          <div class="pagination">
+            <button class="btn btn-sm btn-ghost" id="btnEventsPrev" disabled>上一页</button>
+            <span class="muted mono" id="eventsPageInfo">第 1 页</span>
+            <button class="btn btn-sm btn-ghost" id="btnEventsNext" disabled>下一页</button>
+          </div>
+        </div>
+        <div class="events-list" id="eventsList">
+          <div class="empty-state">请选择一个房间查看长连接事件</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- API Token Modal -->
+  <div class="modal-backdrop hidden" id="tokenModal">
+    <div class="modal modal-sm">
+      <div class="modal-header">
+        <h3>API Token 鉴权设置</h3>
+        <button class="btn btn-ghost btn-sm" id="btnCloseTokenModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted" id="tokenModalHint">如果后端配置了 <code>api_token</code>，请在此输入 Bearer Token（仅保存在当前浏览器 localStorage）。</p>
+        <input type="password" id="tokenInput" class="input" placeholder="输入 API Token..." autocomplete="off" />
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" id="btnClearToken">清除 Token</button>
+        <button class="btn btn-primary" id="btnSaveToken">保存并刷新</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Raw Snapshots Modal -->
+  <div class="modal-backdrop hidden" id="snapshotsModal">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h3 id="snapshotsModalTitle">原始 JSON 快照</h3>
+        <button class="btn btn-ghost btn-sm" id="btnCloseSnapshotsModal">✕</button>
+      </div>
+      <div class="modal-body snapshots-body">
+        <div class="snapshots-sidebar" id="snapshotsSidebar"></div>
+        <div class="snapshots-viewer">
+          <div class="snapshots-toolbar">
+            <span class="muted mono" id="snapshotMeta">选择左侧快照查看</span>
+            <button class="btn btn-sm btn-outline" id="btnCopySnapshot" disabled>复制 JSON</button>
+          </div>
+          <pre class="json-pre" id="snapshotJsonPre"></pre>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div class="toast-container" id="toastContainer"></div>
+
+  <script type="module" src="/assets/app.js"></script>
+</body>
+</html>

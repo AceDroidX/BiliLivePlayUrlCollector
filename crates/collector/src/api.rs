@@ -1,12 +1,16 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
+
+const INDEX_HTML: &str = include_str!("../web/index.html");
+const STYLE_CSS: &str = include_str!("../web/style.css");
+const APP_JS: &str = include_str!("../web/app.js");
 
 use crate::db::{
     Database, LiveSessionRow, RawSnapshotRow, RoomEventRow, StreamFilter, StreamVariantView,
@@ -39,9 +43,30 @@ pub fn build_router(state: ApiState) -> Router {
         ));
 
     Router::new()
+        .route("/", get(serve_index))
+        .route("/assets/style.css", get(serve_style))
+        .route("/assets/app.js", get(serve_app_js))
         .route("/health", get(health))
         .merge(protected)
         .with_state(state)
+}
+
+async fn serve_index() -> Html<&'static str> {
+    Html(INDEX_HTML)
+}
+
+async fn serve_style() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        STYLE_CSS,
+    )
+}
+
+async fn serve_app_js() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        APP_JS,
+    )
 }
 
 async fn auth_middleware(
@@ -298,6 +323,7 @@ mod tests {
 
         // /api/rooms with valid Bearer token -> 200
         let resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/api/rooms")
@@ -308,5 +334,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+
+        // Static frontend assets are served without auth so browser can prompt for token
+        for (uri, expected_ct) in [
+            ("/", "text/html"),
+            ("/assets/style.css", "text/css"),
+            ("/assets/app.js", "application/javascript"),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "failed for {uri}");
+            let ct = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(
+                ct.contains(expected_ct),
+                "unexpected content-type for {uri}: {ct}"
+            );
+        }
     }
 }
