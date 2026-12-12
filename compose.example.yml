@@ -1,0 +1,22 @@
+services:
+  collector:
+    image: acedroidx/bililive_playurl_collector:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: bililive-playurl-collector
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      TZ: Asia/Shanghai
+      CONFIG_PATH: /app/config.toml
+      DATABASE_URL: sqlite:///app/data/collector.db
+      HTTP_BIND: 0.0.0.0:8080
+      RUST_LOG: info,collector=info,bilibili_live_ws=info
+    volumes:
+      - ./data:/app/data
+      - ./config.toml:/app/config.toml:ro

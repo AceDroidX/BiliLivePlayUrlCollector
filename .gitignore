@@ -1,6 +1,7 @@
 /target
 .env
 config.toml
+compose.yml
 *.db
 *.db-shm
 *.db-wal
