@@ -16,8 +16,8 @@ pub use event::{LiveEvent, RoomChangeEvent};
 #[cfg(feature = "extra")]
 pub use extra::{
     DanmuConf, DanmuHost, DanmuInfoData, WbiKeys, WbiSigner, enc_wbi, encode_uri_component,
-    extract_cookie_value, extract_key_from_url, get_conf, get_conf_with_client, get_conf_with_wbi,
-    get_mixin_key, get_room_id, get_room_id_with_client,
+    extract_cookie_value, extract_key_from_url, get_conf_with_wbi, get_mixin_key, get_room_id,
+    get_room_id_with_client,
 };
 #[cfg(feature = "tcp")]
 pub use options::TcpOptions;
@@ -63,7 +63,10 @@ mod tests {
         let hb = encode_heartbeat();
         assert_eq!(hb.len(), HEADER_LEN);
         assert_eq!(u32::from_be_bytes(hb[0..4].try_into().unwrap()), 16);
-        assert_eq!(u32::from_be_bytes(hb[8..12].try_into().unwrap()), OP_HEARTBEAT);
+        assert_eq!(
+            u32::from_be_bytes(hb[8..12].try_into().unwrap()),
+            OP_HEARTBEAT
+        );
 
         let auth = AuthBody::new(21452505, 123, 3, Some("tok".into()), Some("buv".into()));
         let join = encode_join(&auth).unwrap();
@@ -222,9 +225,9 @@ mod tests {
     #[cfg(feature = "ws")]
     #[tokio::test]
     async fn test_live_ws_custom_headers_and_mock_server() {
+        use futures_util::{SinkExt, StreamExt};
         use std::sync::{Arc, Mutex};
         use std::time::Duration;
-        use futures_util::{SinkExt, StreamExt};
         use tokio::net::TcpListener;
         use tokio_tungstenite::accept_hdr_async;
         use tokio_tungstenite::tungstenite::Message;
@@ -303,18 +306,15 @@ mod tests {
 
         assert!(got_preparing);
         assert_eq!(conn.online(), 777);
-        assert_eq!(
-            seen_ua.lock().unwrap().as_deref(),
-            Some("BiliCustomUA/1.0")
-        );
+        assert_eq!(seen_ua.lock().unwrap().as_deref(), Some("BiliCustomUA/1.0"));
         conn.close();
     }
 
     #[cfg(feature = "ws")]
     #[tokio::test]
     async fn test_live_ws_http_connect_proxy() {
-        use std::time::Duration;
         use futures_util::{SinkExt, StreamExt};
+        use std::time::Duration;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::{TcpListener, TcpStream};
         use tokio_tungstenite::accept_async;
@@ -397,7 +397,10 @@ mod tests {
     fn test_no_proxy_matching() {
         assert!(ws::is_no_proxy_match("127.0.0.1", "localhost,127.0.0.1"));
         assert!(ws::is_no_proxy_match("sub.example.com", ".example.com"));
-        assert!(!ws::is_no_proxy_match("broadcastlv.chat.bilibili.com", "localhost,127.0.0.1"));
+        assert!(!ws::is_no_proxy_match(
+            "broadcastlv.chat.bilibili.com",
+            "localhost,127.0.0.1"
+        ));
         assert!(ws::is_no_proxy_match("anything.com", "*"));
     }
 }

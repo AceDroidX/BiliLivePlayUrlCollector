@@ -289,7 +289,8 @@ mod tests {
 
     #[test]
     fn test_parse_dotenv_lenient_unquoted_cookie() {
-        let content = "# comment\ncookie=buvid3=abc-123; SESSDATA=xyz; DedeUserID=42\nAPI_TOKEN=\"tok-1\"\n";
+        let content =
+            "# comment\ncookie=buvid3=abc-123; SESSDATA=xyz; DedeUserID=42\nAPI_TOKEN=\"tok-1\"\n";
         let pairs = parse_dotenv_lenient(content);
         assert_eq!(pairs.len(), 2);
         assert_eq!(pairs[0].0, "cookie");

@@ -112,10 +112,13 @@ async fn fetch_wbi_keys(client: &reqwest::Client, headers: &HeaderMap) -> Result
         .json()
         .await?;
 
-    let wbi_img = resp.data.and_then(|d| d.wbi_img).ok_or_else(|| Error::Api {
-        code: -1,
-        message: "missing data.wbi_img in nav response".to_string(),
-    })?;
+    let wbi_img = resp
+        .data
+        .and_then(|d| d.wbi_img)
+        .ok_or_else(|| Error::Api {
+            code: -1,
+            message: "missing data.wbi_img in nav response".to_string(),
+        })?;
 
     let img_key = extract_key_from_url(&wbi_img.img_url)?;
     let sub_key = extract_key_from_url(&wbi_img.sub_url)?;
@@ -266,19 +269,6 @@ struct RoomInitData {
     room_id: u64,
 }
 
-pub async fn get_conf(room_id: u64) -> Result<DanmuConf> {
-    let client = reqwest::Client::new();
-    get_conf_with_client(&client, room_id).await
-}
-
-pub async fn get_conf_with_client(client: &reqwest::Client, room_id: u64) -> Result<DanmuConf> {
-    let url = format!(
-        "https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo?id={room_id}&type=0"
-    );
-    let resp: ApiResponse<DanmuInfoData> = client.get(&url).send().await?.json().await?;
-    parse_danmu_conf(resp)
-}
-
 /// Fetches `getDanmuInfo` with WBI signing and custom headers (e.g. Cookie, User-Agent, Referer).
 /// Automatically refreshes WBI keys and retries once if Bilibili responds with `-352` or `-403`.
 pub async fn get_conf_with_wbi(
@@ -295,9 +285,8 @@ pub async fn get_conf_with_wbi(
 
     for attempt in 0..2 {
         let query = wbi.sign_params(client, headers, &params).await?;
-        let url = format!(
-            "https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo?{query}"
-        );
+        let url =
+            format!("https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo?{query}");
         let resp: ApiResponse<DanmuInfoData> = client
             .get(&url)
             .headers(headers.clone())

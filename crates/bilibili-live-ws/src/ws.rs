@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc};
 use tokio::time::{Instant, sleep_until};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -16,7 +16,7 @@ use tracing::{debug, warn};
 use url::Url;
 
 use crate::connection::{
-    Command, KeepLiveConnection, LiveConnection, build_auth_packet, wait_or_shutdown,
+    Command, KeepLiveConnection, LiveConnection, build_auth_packet, spawn_keep_live,
 };
 use crate::error::{Error, Result};
 use crate::event::LiveEvent;
@@ -50,7 +50,9 @@ impl LiveWs {
     }
 }
 
-async fn connect_ws_stream(options: &WsOptions) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
+async fn connect_ws_stream(
+    options: &WsOptions,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
     let mut req = options
         .address
         .as_str()
@@ -99,7 +101,14 @@ fn resolve_proxy_url(target_url: &Url, options: &WsOptions) -> Option<String> {
 
     let is_tls = target_url.scheme().eq_ignore_ascii_case("wss");
     let keys: &[&str] = if is_tls {
-        &["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy"]
+        &[
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+        ]
     } else {
         &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
     };
@@ -176,7 +185,11 @@ async fn establish_http_connect_tunnel(proxy_str: &str, target_url: &Url) -> Res
 
     let mut stream = TcpStream::connect((proxy_host, proxy_port))
         .await
-        .map_err(|e| Error::Proxy(format!("failed to connect proxy {proxy_host}:{proxy_port}: {e}")))?;
+        .map_err(|e| {
+            Error::Proxy(format!(
+                "failed to connect proxy {proxy_host}:{proxy_port}: {e}"
+            ))
+        })?;
 
     let mut connect_req = format!(
         "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\nProxy-Connection: Keep-Alive\r\n"
@@ -412,128 +425,6 @@ impl KeepLiveWs {
     where
         F: Fn() -> WsOptionsFuture + Send + Sync + 'static,
     {
-        let (tx, _) = broadcast::channel(keep_options.channel_capacity.max(1));
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let online = Arc::new(AtomicU32::new(0));
-        let connected = Arc::new(AtomicBool::new(false));
-
-        let handle = KeepLiveConnection {
-            room_id,
-            online: Arc::clone(&online),
-            connected: Arc::clone(&connected),
-            tx: tx.clone(),
-            shutdown_tx,
-        };
-
-        tokio::spawn(run_keep_live_ws(
-            room_id,
-            keep_options,
-            Arc::new(provider),
-            tx,
-            shutdown_rx,
-            online,
-            connected,
-        ));
-
-        handle
+        spawn_keep_live(room_id, "ws", keep_options, provider, LiveWs::connect)
     }
-}
-
-async fn run_keep_live_ws<F>(
-    room_id: u64,
-    keep_options: KeepLiveOptions,
-    provider: Arc<F>,
-    tx: broadcast::Sender<LiveEvent>,
-    mut shutdown_rx: watch::Receiver<bool>,
-    online: Arc<AtomicU32>,
-    connected: Arc<AtomicBool>,
-) where
-    F: Fn() -> WsOptionsFuture + Send + Sync + 'static,
-{
-    let mut backoff = keep_options.reconnect_interval;
-
-    loop {
-        if *shutdown_rx.borrow() {
-            break;
-        }
-
-        let opts = tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    break;
-                }
-                continue;
-            }
-            res = provider() => match res {
-                Ok(o) => o,
-                Err(e) => {
-                    let _ = tx.send(LiveEvent::Error(format!("ws options provider failed: {e}")));
-                    if wait_or_shutdown(&mut shutdown_rx, backoff).await {
-                        break;
-                    }
-                    backoff = (backoff * 2).min(keep_options.max_reconnect_interval);
-                    continue;
-                }
-            }
-        };
-
-        let conn = LiveWs::connect(room_id, opts);
-        let mut rx = conn.subscribe();
-        let mut deadline = Instant::now() + keep_options.heartbeat_timeout;
-
-        loop {
-            tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        conn.close();
-                        connected.store(false, Ordering::Relaxed);
-                        return;
-                    }
-                }
-                _ = sleep_until(deadline) => {
-                    conn.close();
-                    connected.store(false, Ordering::Relaxed);
-                    let _ = tx.send(LiveEvent::Timeout);
-                    break;
-                }
-                ev = rx.recv() => {
-                    match ev {
-                        Ok(LiveEvent::Live) => {
-                            connected.store(true, Ordering::Relaxed);
-                            backoff = keep_options.reconnect_interval;
-                            deadline = Instant::now() + keep_options.heartbeat_timeout;
-                            let _ = tx.send(LiveEvent::Live);
-                        }
-                        Ok(LiveEvent::Heartbeat(pop)) => {
-                            online.store(pop, Ordering::Relaxed);
-                            deadline = Instant::now() + keep_options.heartbeat_timeout;
-                            let _ = tx.send(LiveEvent::Heartbeat(pop));
-                        }
-                        Ok(LiveEvent::Close) | Err(broadcast::error::RecvError::Closed) => {
-                            connected.store(false, Ordering::Relaxed);
-                            let _ = tx.send(LiveEvent::Close);
-                            break;
-                        }
-                        Ok(other) => {
-                            let _ = tx.send(other);
-                        }
-                        Err(broadcast::error::RecvError::Lagged(n)) => {
-                            warn!(room_id, lagged = n, "ws event receiver lagged");
-                        }
-                    }
-                }
-            }
-        }
-
-        if *shutdown_rx.borrow() {
-            break;
-        }
-
-        if wait_or_shutdown(&mut shutdown_rx, backoff).await {
-            break;
-        }
-        backoff = (backoff * 2).min(keep_options.max_reconnect_interval);
-    }
-
-    connected.store(false, Ordering::Relaxed);
 }

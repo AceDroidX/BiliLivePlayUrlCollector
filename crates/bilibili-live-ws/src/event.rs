@@ -5,10 +5,7 @@ pub enum LiveEvent {
     Open,
     Live,
     Heartbeat(u32),
-    Message {
-        cmd: Option<String>,
-        raw: Value,
-    },
+    Message { cmd: Option<String>, raw: Value },
     Timeout,
     Close,
     Error(String),

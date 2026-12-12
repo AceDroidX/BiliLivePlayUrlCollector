@@ -5,12 +5,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc};
 use tokio::time::{Instant, sleep_until};
 use tracing::{debug, warn};
 
 use crate::connection::{
-    Command, KeepLiveConnection, LiveConnection, build_auth_packet, wait_or_shutdown,
+    Command, KeepLiveConnection, LiveConnection, build_auth_packet, spawn_keep_live,
 };
 use crate::error::Result;
 use crate::event::LiveEvent;
@@ -57,7 +57,9 @@ async fn run_tcp_connection(
     let stream = match TcpStream::connect(&addr).await {
         Ok(s) => s,
         Err(e) => {
-            let _ = tx.send(LiveEvent::Error(format!("tcp connect failed ({addr}): {e}")));
+            let _ = tx.send(LiveEvent::Error(format!(
+                "tcp connect failed ({addr}): {e}"
+            )));
             closed.store(true, Ordering::SeqCst);
             let _ = tx.send(LiveEvent::Close);
             return;
@@ -218,128 +220,6 @@ impl KeepLiveTcp {
     where
         F: Fn() -> TcpOptionsFuture + Send + Sync + 'static,
     {
-        let (tx, _) = broadcast::channel(keep_options.channel_capacity.max(1));
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let online = Arc::new(AtomicU32::new(0));
-        let connected = Arc::new(AtomicBool::new(false));
-
-        let handle = KeepLiveConnection {
-            room_id,
-            online: Arc::clone(&online),
-            connected: Arc::clone(&connected),
-            tx: tx.clone(),
-            shutdown_tx,
-        };
-
-        tokio::spawn(run_keep_live_tcp(
-            room_id,
-            keep_options,
-            Arc::new(provider),
-            tx,
-            shutdown_rx,
-            online,
-            connected,
-        ));
-
-        handle
+        spawn_keep_live(room_id, "tcp", keep_options, provider, LiveTcp::connect)
     }
-}
-
-async fn run_keep_live_tcp<F>(
-    room_id: u64,
-    keep_options: KeepLiveOptions,
-    provider: Arc<F>,
-    tx: broadcast::Sender<LiveEvent>,
-    mut shutdown_rx: watch::Receiver<bool>,
-    online: Arc<AtomicU32>,
-    connected: Arc<AtomicBool>,
-) where
-    F: Fn() -> TcpOptionsFuture + Send + Sync + 'static,
-{
-    let mut backoff = keep_options.reconnect_interval;
-
-    loop {
-        if *shutdown_rx.borrow() {
-            break;
-        }
-
-        let opts = tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    break;
-                }
-                continue;
-            }
-            res = provider() => match res {
-                Ok(o) => o,
-                Err(e) => {
-                    let _ = tx.send(LiveEvent::Error(format!("tcp options provider failed: {e}")));
-                    if wait_or_shutdown(&mut shutdown_rx, backoff).await {
-                        break;
-                    }
-                    backoff = (backoff * 2).min(keep_options.max_reconnect_interval);
-                    continue;
-                }
-            }
-        };
-
-        let conn = LiveTcp::connect(room_id, opts);
-        let mut rx = conn.subscribe();
-        let mut deadline = Instant::now() + keep_options.heartbeat_timeout;
-
-        loop {
-            tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        conn.close();
-                        connected.store(false, Ordering::Relaxed);
-                        return;
-                    }
-                }
-                _ = sleep_until(deadline) => {
-                    conn.close();
-                    connected.store(false, Ordering::Relaxed);
-                    let _ = tx.send(LiveEvent::Timeout);
-                    break;
-                }
-                ev = rx.recv() => {
-                    match ev {
-                        Ok(LiveEvent::Live) => {
-                            connected.store(true, Ordering::Relaxed);
-                            backoff = keep_options.reconnect_interval;
-                            deadline = Instant::now() + keep_options.heartbeat_timeout;
-                            let _ = tx.send(LiveEvent::Live);
-                        }
-                        Ok(LiveEvent::Heartbeat(pop)) => {
-                            online.store(pop, Ordering::Relaxed);
-                            deadline = Instant::now() + keep_options.heartbeat_timeout;
-                            let _ = tx.send(LiveEvent::Heartbeat(pop));
-                        }
-                        Ok(LiveEvent::Close) | Err(broadcast::error::RecvError::Closed) => {
-                            connected.store(false, Ordering::Relaxed);
-                            let _ = tx.send(LiveEvent::Close);
-                            break;
-                        }
-                        Ok(other) => {
-                            let _ = tx.send(other);
-                        }
-                        Err(broadcast::error::RecvError::Lagged(n)) => {
-                            warn!(room_id, lagged = n, "tcp event receiver lagged");
-                        }
-                    }
-                }
-            }
-        }
-
-        if *shutdown_rx.borrow() {
-            break;
-        }
-
-        if wait_or_shutdown(&mut shutdown_rx, backoff).await {
-            break;
-        }
-        backoff = (backoff * 2).min(keep_options.max_reconnect_interval);
-    }
-
-    connected.store(false, Ordering::Relaxed);
 }

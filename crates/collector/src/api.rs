@@ -32,7 +32,10 @@ pub fn build_router(state: ApiState) -> Router {
         .route("/api/rooms/{room_id}/events", get(list_room_events))
         .route("/api/sessions", get(list_sessions))
         .route("/api/sessions/{session_id}", get(get_session_detail))
-        .route("/api/sessions/{session_id}/streams", get(list_session_streams))
+        .route(
+            "/api/sessions/{session_id}/streams",
+            get(list_session_streams),
+        )
         .route(
             "/api/sessions/{session_id}/snapshots",
             get(list_session_snapshots),
@@ -64,7 +67,10 @@ async fn serve_style() -> impl IntoResponse {
 
 async fn serve_app_js() -> impl IntoResponse {
     (
-        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
         APP_JS,
     )
 }

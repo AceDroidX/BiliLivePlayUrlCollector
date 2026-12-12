@@ -267,7 +267,7 @@ mod tests {
 
     #[test]
     fn test_parse_backup_samples() {
-        let offline_raw = include_str!("../../../../backup/未开播.json");
+        let offline_raw = include_str!("../../fixtures/未开播.json");
         let offline: ApiResponse<RoomPlayInfoData> = serde_json::from_str(offline_raw).unwrap();
         assert_eq!(offline.code, 0);
         let offline_data = offline.data.unwrap();
@@ -275,7 +275,7 @@ mod tests {
         assert_eq!(offline_data.live_time, 0);
         assert!(extract_stream_variants(&offline_data).is_empty());
 
-        let origin_raw = include_str!("../../../../backup/真原画.json");
+        let origin_raw = include_str!("../../fixtures/真原画.json");
         let origin: ApiResponse<RoomPlayInfoData> = serde_json::from_str(origin_raw).unwrap();
         let origin_data = origin.data.unwrap();
         assert_eq!(origin_data.live_status, 1);
@@ -297,7 +297,7 @@ mod tests {
                 .starts_with("https://cn-gddg-cu-01-41.bilivideo.com/live-bvc/207047/live_76last_Sn1hQzz_d5uxh.flv?expires=")
         );
 
-        let degraded_raw = include_str!("../../../../backup/二压原画.json");
+        let degraded_raw = include_str!("../../fixtures/二压原画.json");
         let degraded: ApiResponse<RoomPlayInfoData> = serde_json::from_str(degraded_raw).unwrap();
         let degraded_data = degraded.data.unwrap();
         let degraded_variants = extract_stream_variants(&degraded_data);
@@ -309,7 +309,7 @@ mod tests {
             "live_76last_Sn1hQzz_d5uxh_bluray.flv"
         );
 
-        let base_raw = include_str!("../../../../backup/getRoomBaseInfo.json");
+        let base_raw = include_str!("../../fixtures/getRoomBaseInfo.json");
         let base: ApiResponse<RoomBaseInfoData> = serde_json::from_str(base_raw).unwrap();
         let info = base
             .data

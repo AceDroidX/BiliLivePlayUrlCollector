@@ -148,6 +148,18 @@ pub struct StreamFilter {
     pub suffix: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct NewRoomEvent<'a> {
+    pub room_id: i64,
+    pub session_id: Option<i64>,
+    pub event_type: &'a str,
+    pub title: Option<&'a str>,
+    pub area_name: Option<&'a str>,
+    pub parent_area_name: Option<&'a str>,
+    pub received_at: i64,
+    pub payload_json: &'a str,
+}
+
 impl Database {
     pub async fn connect(database_url: &str) -> Result<Self> {
         ensure_sqlite_parent_dir(database_url)?;
@@ -181,22 +193,19 @@ impl Database {
         uid: i64,
         now: i64,
     ) -> Result<(LiveSessionRow, bool)> {
-        let existing: Option<LiveSessionRow> = sqlx::query_as(
-            "SELECT * FROM live_sessions WHERE room_id = ? AND live_time = ?",
-        )
-        .bind(room_id)
-        .bind(live_time)
-        .fetch_optional(&self.pool)
-        .await?;
+        let existing: Option<LiveSessionRow> =
+            sqlx::query_as("SELECT * FROM live_sessions WHERE room_id = ? AND live_time = ?")
+                .bind(room_id)
+                .bind(live_time)
+                .fetch_optional(&self.pool)
+                .await?;
 
         if let Some(mut row) = existing {
-            sqlx::query(
-                "UPDATE live_sessions SET last_seen_at = ?, ended_at = NULL WHERE id = ?",
-            )
-            .bind(now)
-            .bind(row.id)
-            .execute(&self.pool)
-            .await?;
+            sqlx::query("UPDATE live_sessions SET last_seen_at = ?, ended_at = NULL WHERE id = ?")
+                .bind(now)
+                .bind(row.id)
+                .execute(&self.pool)
+                .await?;
             row.last_seen_at = now;
             row.ended_at = None;
             return Ok((row, false));
@@ -270,13 +279,11 @@ impl Database {
     }
 
     pub async fn mark_session_ended(&self, session_id: i64, ended_at: i64) -> Result<()> {
-        sqlx::query(
-            "UPDATE live_sessions SET ended_at = COALESCE(ended_at, ?) WHERE id = ?",
-        )
-        .bind(ended_at)
-        .bind(session_id)
-        .execute(&self.pool)
-        .await?;
+        sqlx::query("UPDATE live_sessions SET ended_at = COALESCE(ended_at, ?) WHERE id = ?")
+            .bind(ended_at)
+            .bind(session_id)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -390,31 +397,20 @@ impl Database {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn insert_room_event(
-        &self,
-        room_id: i64,
-        session_id: Option<i64>,
-        event_type: &str,
-        title: Option<&str>,
-        area_name: Option<&str>,
-        parent_area_name: Option<&str>,
-        received_at: i64,
-        payload_json: &str,
-    ) -> Result<()> {
+    pub async fn insert_room_event(&self, ev: &NewRoomEvent<'_>) -> Result<()> {
         sqlx::query(
             "INSERT INTO room_events (
                 room_id, session_id, event_type, title, area_name, parent_area_name, received_at, payload_json
              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
-        .bind(room_id)
-        .bind(session_id)
-        .bind(event_type)
-        .bind(title)
-        .bind(area_name)
-        .bind(parent_area_name)
-        .bind(received_at)
-        .bind(payload_json)
+        .bind(ev.room_id)
+        .bind(ev.session_id)
+        .bind(ev.event_type)
+        .bind(ev.title)
+        .bind(ev.area_name)
+        .bind(ev.parent_area_name)
+        .bind(ev.received_at)
+        .bind(ev.payload_json)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -561,13 +557,18 @@ mod tests {
     async fn test_sqlite_dedup_and_events() {
         let db = Database::connect("sqlite::memory:").await.unwrap();
 
-        let origin_raw = include_str!("../../../backup/真原画.json");
+        let origin_raw = include_str!("../fixtures/真原画.json");
         let origin: ApiResponse<RoomPlayInfoData> = serde_json::from_str(origin_raw).unwrap();
         let origin_data = origin.data.unwrap();
         let origin_variants = extract_stream_variants(&origin_data);
 
         let (session, is_new) = db
-            .upsert_live_session(origin_data.room_id, origin_data.live_time, origin_data.uid, 1000)
+            .upsert_live_session(
+                origin_data.room_id,
+                origin_data.live_time,
+                origin_data.uid,
+                1000,
+            )
             .await
             .unwrap();
         assert!(is_new);
@@ -580,13 +581,24 @@ mod tests {
             }
         }
         assert_eq!(new_count, 3);
-        db.insert_raw_snapshot(session.id, origin_data.room_id, "new_session", 1000, origin_raw)
-            .await
-            .unwrap();
+        db.insert_raw_snapshot(
+            session.id,
+            origin_data.room_id,
+            "new_session",
+            1000,
+            origin_raw,
+        )
+        .await
+        .unwrap();
 
         // Second poll with same origin variants -> should update, not insert
         let (session2, is_new2) = db
-            .upsert_live_session(origin_data.room_id, origin_data.live_time, origin_data.uid, 1010)
+            .upsert_live_session(
+                origin_data.room_id,
+                origin_data.live_time,
+                origin_data.uid,
+                1010,
+            )
             .await
             .unwrap();
         assert!(!is_new2);
@@ -601,7 +613,7 @@ mod tests {
         assert_eq!(new_count2, 0);
 
         // Degraded poll -> should insert 7 new variants
-        let degraded_raw = include_str!("../../../backup/二压原画.json");
+        let degraded_raw = include_str!("../fixtures/二压原画.json");
         let degraded: ApiResponse<RoomPlayInfoData> = serde_json::from_str(degraded_raw).unwrap();
         let degraded_variants = extract_stream_variants(&degraded.data.unwrap());
         let mut degraded_new = 0;
@@ -611,9 +623,15 @@ mod tests {
             }
         }
         assert_eq!(degraded_new, 7);
-        db.insert_raw_snapshot(session.id, origin_data.room_id, "new_variant", 1300, degraded_raw)
-            .await
-            .unwrap();
+        db.insert_raw_snapshot(
+            session.id,
+            origin_data.room_id,
+            "new_variant",
+            1300,
+            degraded_raw,
+        )
+        .await
+        .unwrap();
 
         let all_variants = db
             .list_stream_variants(session.id, &StreamFilter::default())
@@ -643,19 +661,22 @@ mod tests {
         let updated = db.get_session_by_id(session.id).await.unwrap().unwrap();
         assert_eq!(updated.title.as_deref(), Some("改标题了"));
 
-        db.insert_room_event(
-            origin_data.room_id,
-            Some(session.id),
-            "ROOM_CHANGE",
-            Some("改标题了"),
-            Some("单机"),
-            None,
-            1350,
-            "{}",
-        )
+        db.insert_room_event(&NewRoomEvent {
+            room_id: origin_data.room_id,
+            session_id: Some(session.id),
+            event_type: "ROOM_CHANGE",
+            title: Some("改标题了"),
+            area_name: Some("单机"),
+            parent_area_name: None,
+            received_at: 1350,
+            payload_json: "{}",
+        })
         .await
         .unwrap();
-        let events = db.list_room_events(origin_data.room_id, 10, 0).await.unwrap();
+        let events = db
+            .list_room_events(origin_data.room_id, 10, 0)
+            .await
+            .unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event_type, "ROOM_CHANGE");
     }
