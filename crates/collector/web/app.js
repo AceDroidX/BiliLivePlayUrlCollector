@@ -87,6 +87,19 @@ function formatTs(ts) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
+function formatSinceLive(ts, liveTime) {
+  if (!ts || !liveTime) return "";
+  const diff = ts - liveTime;
+  const sign = diff < 0 ? "-" : "+";
+  const abs = Math.abs(diff);
+  const h = Math.floor(abs / 3600);
+  const m = Math.floor((abs % 3600) / 60);
+  const s = abs % 60;
+  if (h > 0) return ` (${sign}${h}h${m}m${s}s)`;
+  if (m > 0) return ` (${sign}${m}m${s}s)`;
+  return ` (${sign}${s}s)`;
+}
+
 function formatExpiry(expiresAt) {
   if (!expiresAt) return { text: "未知", cls: "muted" };
   const diff = expiresAt - Math.floor(Date.now() / 1000);
@@ -435,8 +448,8 @@ function renderSessionDetail() {
             <span>分辨率 ${escapeHtml(res)}</span>
             <span>码率 ${escapeHtml(bitrate)}</span>
             <span>捕获 ${escapeHtml(v.seen_count)} 次</span>
-            <span>首见 ${escapeHtml(formatTs(v.first_seen_at))}</span>
-            <span>更新 ${escapeHtml(formatTs(v.last_seen_at))}</span>
+            <span>首见 ${escapeHtml(formatTs(v.first_seen_at) + formatSinceLive(v.first_seen_at, s.live_time))}</span>
+            <span>更新 ${escapeHtml(formatTs(v.last_seen_at) + formatSinceLive(v.last_seen_at, s.live_time))}</span>
             <span class="${exp.cls}">${escapeHtml(exp.text)}</span>
           </div>
           <div class="stream-path" title="${escapeHtml(v.base_url)}">${escapeHtml(v.normalized_path)}</div>
